@@ -3,12 +3,10 @@ package main
 import (
 	"context"
 	"mcp-mysql-server/config"
-	"mcp-mysql-server/db"
 	"mcp-mysql-server/errors"
 	"mcp-mysql-server/logger"
 	"mcp-mysql-server/mcp"
 	"mcp-mysql-server/tools"
-	"mcp-mysql-server/tunnel"
 	"os"
 	"os/signal"
 	"syscall"
@@ -34,14 +32,13 @@ func main() {
 
 // App holds the application components.
 type App struct {
-	cfg       *config.Config
-	log       *logger.Logger
-	tunnelMgr *tunnel.Manager
-	dbConn    *db.Connection
-	server    *mcp.Server
+	cfg    *config.Config
+	log    *logger.Logger
+	server *mcp.Server
 }
 
 // initializeApp sets up all application components.
+// SSH tunnel and DB connection are deferred to the first query.
 func initializeApp(ctx context.Context) (*App, error) {
 	log := logger.New()
 
@@ -51,28 +48,13 @@ func initializeApp(ctx context.Context) (*App, error) {
 		return nil, errors.ErrConfigInvalid
 	}
 
-	tunnelMgr := tunnel.NewManager(cfg, log)
-	if err := tunnelMgr.Connect(ctx); err != nil {
-		log.Error("Failed to establish SSH tunnel: %v", err)
-		return nil, err
-	}
-
-	dbConn := db.NewConnection(cfg, log)
-	if err := dbConn.Connect(ctx, tunnelMgr); err != nil {
-		log.Error("Failed to connect to database: %v", err)
-		tunnelMgr.Close()
-		return nil, err
-	}
-
-	queryTool := tools.NewQueryTool(dbConn.DB(), cfg, log)
+	queryTool := tools.NewLazyQueryTool(cfg, log)
 	server := mcp.NewServer(queryTool, log)
 
 	return &App{
-		cfg:       cfg,
-		log:       log,
-		tunnelMgr: tunnelMgr,
-		dbConn:    dbConn,
-		server:    server,
+		cfg:    cfg,
+		log:    log,
+		server: server,
 	}, nil
 }
 
@@ -105,14 +87,5 @@ func (a *App) Run(ctx context.Context) error {
 
 // cleanup closes all connections.
 func (a *App) cleanup() {
-	if a.dbConn != nil {
-		if err := a.dbConn.Close(); err != nil {
-			a.log.Error("Error closing database connection: %v", err)
-		}
-	}
-	if a.tunnelMgr != nil {
-		if err := a.tunnelMgr.Close(); err != nil {
-			a.log.Error("Error closing SSH tunnel: %v", err)
-		}
-	}
+	// Cleanup is handled by the lazy query tool
 }

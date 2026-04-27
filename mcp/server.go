@@ -6,19 +6,23 @@ import (
 	"fmt"
 	"io"
 	"mcp-mysql-server/logger"
-	"mcp-mysql-server/tools"
 	"os"
 )
+
+// QueryRunner executes SQL queries and returns results.
+type QueryRunner interface {
+	RunQuery(ctx context.Context, query string) (interface{}, error)
+}
 
 // Server handles MCP protocol communication.
 type Server struct {
 	protocol  *Protocol
-	queryTool *tools.QueryTool
+	queryTool QueryRunner
 	log       *logger.Logger
 }
 
 // NewServer creates a new MCP server.
-func NewServer(queryTool *tools.QueryTool, log *logger.Logger) *Server {
+func NewServer(queryTool QueryRunner, log *logger.Logger) *Server {
 	return &Server{
 		protocol:  NewProtocol(os.Stdin, os.Stdout, log),
 		queryTool: queryTool,
