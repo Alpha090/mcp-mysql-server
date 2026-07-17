@@ -12,5 +12,7 @@ var (
 	ErrDBConnectionFailed   = errors.New("database connection failed")
 	ErrQueryExecutionFailed = errors.New("query execution failed")
 	ErrConfigInvalid       = errors.New("invalid configuration")
+	ErrConnectionNotFound  = errors.New("connection not found")
+	ErrNoActiveConnection  = errors.New("no connection selected, use switch_connection first")
 )
 

@@ -6,27 +6,34 @@ import (
 	"fmt"
 	"io"
 	"mcp-mysql-server/logger"
+	"mcp-mysql-server/tools"
 	"os"
+	"strings"
 )
 
-// QueryRunner executes SQL queries and returns results.
-type QueryRunner interface {
+// ToolHandler provides query execution and connection management.
+type ToolHandler interface {
 	RunQuery(ctx context.Context, query string) (interface{}, error)
+	SwitchConnection(name string) (string, error)
+	AddConnection(name, host, description string) (string, error)
+	RemoveConnection(name string) (string, error)
+	UpdateConnection(name, host, description string) (string, error)
+	ListConnections() []tools.ConnectionInfo
 }
 
 // Server handles MCP protocol communication.
 type Server struct {
-	protocol  *Protocol
-	queryTool QueryRunner
-	log       *logger.Logger
+	protocol    *Protocol
+	toolHandler ToolHandler
+	log         *logger.Logger
 }
 
 // NewServer creates a new MCP server.
-func NewServer(queryTool QueryRunner, log *logger.Logger) *Server {
+func NewServer(toolHandler ToolHandler, log *logger.Logger) *Server {
 	return &Server{
-		protocol:  NewProtocol(os.Stdin, os.Stdout, log),
-		queryTool: queryTool,
-		log:       log,
+		protocol:    NewProtocol(os.Stdin, os.Stdout, log),
+		toolHandler: toolHandler,
+		log:         log,
 	}
 }
 
@@ -42,14 +49,12 @@ func (s *Server) Run(ctx context.Context) error {
 			continue
 		}
 
-		// Skip empty requests
 		if req == nil {
 			continue
 		}
 
 		if err := s.handleRequest(ctx, req); err != nil {
 			s.log.Error("Failed to handle request: %v", err)
-			// If it's a request (has ID), send error response
 			if req.ID != nil {
 				_ = s.protocol.WriteError(req.ID, -32000, fmt.Sprintf("Internal error: %v", err), nil)
 			}
@@ -57,13 +62,10 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 }
 
-// handleRequest processes a single JSON-RPC request.
 func (s *Server) handleRequest(ctx context.Context, req *JSONRPCRequest) error {
-	// Handle notifications (requests without ID) - don't send responses
 	if req.ID == nil {
 		switch req.Method {
 		case "notifications/initialized":
-			// Client is notifying us that initialization is complete
 			s.log.Info("Client initialized")
 			return nil
 		default:
@@ -72,7 +74,6 @@ func (s *Server) handleRequest(ctx context.Context, req *JSONRPCRequest) error {
 		}
 	}
 
-	// Handle requests (with ID) - must send responses
 	switch req.Method {
 	case "initialize":
 		return s.handleInitialize(req)
@@ -85,7 +86,6 @@ func (s *Server) handleRequest(ctx context.Context, req *JSONRPCRequest) error {
 	}
 }
 
-// handleInitialize handles the initialize method.
 func (s *Server) handleInitialize(req *JSONRPCRequest) error {
 	result := InitializeResult{
 		ProtocolVersion: "2024-11-05",
@@ -100,12 +100,31 @@ func (s *Server) handleInitialize(req *JSONRPCRequest) error {
 	return s.protocol.WriteResult(req.ID, result)
 }
 
-// handleToolsList handles the tools/list method.
 func (s *Server) handleToolsList(req *JSONRPCRequest) error {
-	tools := []Tool{
+	conns := s.toolHandler.ListConnections()
+	connNames := make([]interface{}, len(conns))
+	var descParts []string
+	for i, c := range conns {
+		connNames[i] = c.Name
+		label := fmt.Sprintf("%s (%s)", c.Name, c.Host)
+		if c.Description != "" {
+			label += fmt.Sprintf(" - %s", c.Description)
+		}
+		if c.Active {
+			label += " [ACTIVE]"
+		}
+		descParts = append(descParts, label)
+	}
+
+	connListDesc := "None"
+	if len(descParts) > 0 {
+		connListDesc = strings.Join(descParts, ", ")
+	}
+
+	toolsList := []Tool{
 		{
 			Name:        "run_query",
-			Description: "Execute a SQL query (SELECT, INSERT, UPDATE, DELETE) on the MySQL database",
+			Description: "Execute a SQL query on the active MySQL connection. You must call switch_connection first to select a connection.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -117,55 +136,240 @@ func (s *Server) handleToolsList(req *JSONRPCRequest) error {
 				"required": []string{"query"},
 			},
 		},
+		{
+			Name:        "switch_connection",
+			Description: fmt.Sprintf("Select the active MySQL connection. You MUST call this before run_query. Available: %s", connListDesc),
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "Name of the connection to switch to",
+						"enum":        connNames,
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+		{
+			Name:        "add_connection",
+			Description: "Add a new MySQL connection. Provide a unique name and host IP, and an optional description.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "Unique name for the connection",
+					},
+					"host": map[string]interface{}{
+						"type":        "string",
+						"description": "MySQL host IP address",
+					},
+					"description": map[string]interface{}{
+						"type":        "string",
+						"description": "Optional human-readable description of the connection",
+					},
+				},
+				"required": []string{"name", "host"},
+			},
+		},
+		{
+			Name:        "remove_connection",
+			Description: fmt.Sprintf("Remove a MySQL connection. Available: %s", connListDesc),
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "Name of the connection to remove",
+						"enum":        connNames,
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+		{
+			Name:        "update_connection",
+			Description: fmt.Sprintf("Update the host and/or description of an existing MySQL connection. Provide at least one of host or description. Available: %s", connListDesc),
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "Name of the connection to update",
+						"enum":        connNames,
+					},
+					"host": map[string]interface{}{
+						"type":        "string",
+						"description": "New MySQL host IP address (optional)",
+					},
+					"description": map[string]interface{}{
+						"type":        "string",
+						"description": "New human-readable description (optional)",
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+		{
+			Name:        "list_connections",
+			Description: "List all configured MySQL connections with their host, description, and which one is active.",
+			InputSchema: map[string]interface{}{
+				"type":       "object",
+				"properties": map[string]interface{}{},
+			},
+		},
 	}
 
-	result := ToolsListResult{Tools: tools}
+	result := ToolsListResult{Tools: toolsList}
 	return s.protocol.WriteResult(req.ID, result)
 }
 
-// handleToolsCall handles the tools/call method.
 func (s *Server) handleToolsCall(ctx context.Context, req *JSONRPCRequest) error {
 	var params ToolsCallParams
 	paramsBytes, err := json.Marshal(req.Params)
 	if err != nil {
 		return s.protocol.WriteError(req.ID, -32602, "Invalid params", nil)
 	}
-
 	if err := json.Unmarshal(paramsBytes, &params); err != nil {
 		return s.protocol.WriteError(req.ID, -32602, "Invalid params", nil)
 	}
 
-	if params.Name != "run_query" {
+	switch params.Name {
+	case "run_query":
+		return s.handleRunQuery(ctx, req, params)
+	case "switch_connection":
+		return s.handleSwitchConnection(req, params)
+	case "add_connection":
+		return s.handleAddConnection(req, params)
+	case "remove_connection":
+		return s.handleRemoveConnection(req, params)
+	case "update_connection":
+		return s.handleUpdateConnection(req, params)
+	case "list_connections":
+		return s.handleListConnections(req)
+	default:
 		return s.protocol.WriteError(req.ID, -32601, "Unknown tool", nil)
 	}
+}
 
-	// Extract query from arguments
+func (s *Server) handleListConnections(req *JSONRPCRequest) error {
+	conns := s.toolHandler.ListConnections()
+
+	list := make([]map[string]interface{}, 0, len(conns))
+	for _, c := range conns {
+		list = append(list, map[string]interface{}{
+			"name":        c.Name,
+			"host":        c.Host,
+			"description": c.Description,
+			"active":      c.Active,
+		})
+	}
+
+	resultJSON, err := json.Marshal(list)
+	if err != nil {
+		return s.protocol.WriteError(req.ID, -32000, "Failed to serialize connections", nil)
+	}
+
+	callResult := ToolsCallResult{
+		Content: []Content{{Type: "text", Text: string(resultJSON)}},
+	}
+	return s.protocol.WriteResult(req.ID, callResult)
+}
+
+func (s *Server) handleRunQuery(ctx context.Context, req *JSONRPCRequest, params ToolsCallParams) error {
 	queryArg, ok := params.Arguments["query"].(string)
 	if !ok {
 		return s.protocol.WriteError(req.ID, -32602, "Missing or invalid query parameter", nil)
 	}
 
-	// Execute query
-	result, err := s.queryTool.RunQuery(ctx, queryArg)
+	result, err := s.toolHandler.RunQuery(ctx, queryArg)
 	if err != nil {
-		errorMsg := fmt.Sprintf("Query execution failed: %v", err)
-		return s.protocol.WriteError(req.ID, -32000, errorMsg, nil)
+		return s.protocol.WriteError(req.ID, -32000, fmt.Sprintf("Query execution failed: %v", err), nil)
 	}
 
-	// Format result as JSON string
 	resultJSON, err := json.Marshal(result)
 	if err != nil {
 		return s.protocol.WriteError(req.ID, -32000, "Failed to serialize result", nil)
 	}
 
 	callResult := ToolsCallResult{
-		Content: []Content{
-			{
-				Type: "text",
-				Text: string(resultJSON),
-			},
-		},
+		Content: []Content{{Type: "text", Text: string(resultJSON)}},
+	}
+	return s.protocol.WriteResult(req.ID, callResult)
+}
+
+func (s *Server) handleSwitchConnection(req *JSONRPCRequest, params ToolsCallParams) error {
+	nameArg, ok := params.Arguments["name"].(string)
+	if !ok {
+		return s.protocol.WriteError(req.ID, -32602, "Missing or invalid name parameter", nil)
 	}
 
+	msg, err := s.toolHandler.SwitchConnection(nameArg)
+	if err != nil {
+		return s.protocol.WriteError(req.ID, -32000, fmt.Sprintf("Switch failed: %v", err), nil)
+	}
+
+	callResult := ToolsCallResult{
+		Content: []Content{{Type: "text", Text: msg}},
+	}
+	return s.protocol.WriteResult(req.ID, callResult)
+}
+
+func (s *Server) handleAddConnection(req *JSONRPCRequest, params ToolsCallParams) error {
+	nameArg, ok := params.Arguments["name"].(string)
+	if !ok {
+		return s.protocol.WriteError(req.ID, -32602, "Missing or invalid name parameter", nil)
+	}
+	hostArg, ok := params.Arguments["host"].(string)
+	if !ok {
+		return s.protocol.WriteError(req.ID, -32602, "Missing or invalid host parameter", nil)
+	}
+	descArg, _ := params.Arguments["description"].(string)
+
+	msg, err := s.toolHandler.AddConnection(nameArg, hostArg, descArg)
+	if err != nil {
+		return s.protocol.WriteError(req.ID, -32000, fmt.Sprintf("Add failed: %v", err), nil)
+	}
+
+	callResult := ToolsCallResult{
+		Content: []Content{{Type: "text", Text: msg}},
+	}
+	return s.protocol.WriteResult(req.ID, callResult)
+}
+
+func (s *Server) handleRemoveConnection(req *JSONRPCRequest, params ToolsCallParams) error {
+	nameArg, ok := params.Arguments["name"].(string)
+	if !ok {
+		return s.protocol.WriteError(req.ID, -32602, "Missing or invalid name parameter", nil)
+	}
+
+	msg, err := s.toolHandler.RemoveConnection(nameArg)
+	if err != nil {
+		return s.protocol.WriteError(req.ID, -32000, fmt.Sprintf("Remove failed: %v", err), nil)
+	}
+
+	callResult := ToolsCallResult{
+		Content: []Content{{Type: "text", Text: msg}},
+	}
+	return s.protocol.WriteResult(req.ID, callResult)
+}
+
+func (s *Server) handleUpdateConnection(req *JSONRPCRequest, params ToolsCallParams) error {
+	nameArg, ok := params.Arguments["name"].(string)
+	if !ok {
+		return s.protocol.WriteError(req.ID, -32602, "Missing or invalid name parameter", nil)
+	}
+	hostArg, _ := params.Arguments["host"].(string)
+	descArg, _ := params.Arguments["description"].(string)
+
+	msg, err := s.toolHandler.UpdateConnection(nameArg, hostArg, descArg)
+	if err != nil {
+		return s.protocol.WriteError(req.ID, -32000, fmt.Sprintf("Update failed: %v", err), nil)
+	}
+
+	callResult := ToolsCallResult{
+		Content: []Content{{Type: "text", Text: msg}},
+	}
 	return s.protocol.WriteResult(req.ID, callResult)
 }

@@ -12,9 +12,11 @@ import (
 
 // Config holds all configuration for the MCP MySQL server.
 type Config struct {
-	SSH SSHConfig
-	DB  DBConfig
-	Sec SecurityConfig
+	SSH             SSHConfig
+	DB              DBConfig
+	Sec             SecurityConfig
+	Connections     []ConnectionEntry
+	ConnectionsFile string
 }
 
 // SSHConfig holds SSH tunnel configuration.
@@ -76,6 +78,17 @@ func Load() (*Config, error) {
 		},
 	}
 
+	// Load connections from JSON file
+	connPath := getEnv("CONNECTIONS_FILE", "connections.json")
+	cfg.ConnectionsFile = connPath
+	conns, err := LoadConnections(connPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errors.ErrConfigInvalid, err)
+	}
+	if conns != nil {
+		cfg.Connections = conns
+	}
+
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
@@ -95,9 +108,6 @@ func (c *Config) validate() error {
 	}
 	if c.SSH.KeyPath == "" && c.SSH.AuthSock == "" {
 		missing = append(missing, "SSH_KEY_PATH or SSH_AUTH_SOCK")
-	}
-	if c.DB.Host == "" {
-		missing = append(missing, "DB_HOST")
 	}
 	if c.DB.User == "" {
 		missing = append(missing, "DB_USER")
