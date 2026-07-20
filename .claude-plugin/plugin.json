@@ -1,0 +1,92 @@
+{
+  "name": "mysql-mcp",
+  "displayName": "MySQL over SSH (MCP)",
+  "version": "1.2.0",
+  "description": "Query MySQL databases through an SSH tunnel via MCP. Pick a connection per query, attach named credential sets, and choose which query classes are allowed at setup.",
+  "author": {
+    "name": "Alpha090",
+    "email": "abhishekmr125@gmail.com"
+  },
+  "homepage": "https://github.com/Alpha090/mcp-mysql-server",
+  "repository": "https://github.com/Alpha090/mcp-mysql-server",
+  "license": "MIT",
+  "keywords": ["mcp", "mysql", "ssh", "database", "sql"],
+  "userConfig": {
+    "ssh_host": {
+      "type": "string",
+      "title": "SSH host",
+      "description": "Bastion or MySQL host to open the SSH tunnel to (e.g. bastion.example.com).",
+      "required": true
+    },
+    "ssh_user": {
+      "type": "string",
+      "title": "SSH user",
+      "description": "SSH username (e.g. your SSH login name).",
+      "required": true
+    },
+    "ssh_key_path": {
+      "type": "string",
+      "title": "SSH private key path",
+      "description": "Path to your SSH private key. A leading ~ is expanded.",
+      "default": "~/.ssh/id_rsa"
+    },
+    "db_user": {
+      "type": "string",
+      "title": "MySQL user",
+      "description": "MySQL username.",
+      "required": true
+    },
+    "db_password": {
+      "type": "string",
+      "title": "MySQL password",
+      "description": "MySQL password. Stored in your OS keychain.",
+      "sensitive": true,
+      "required": true
+    },
+    "db_name": {
+      "type": "string",
+      "title": "MySQL database",
+      "description": "Default database name to connect to.",
+      "required": true
+    },
+    "allow_read_write": {
+      "type": "boolean",
+      "title": "Allow read/write (SELECT, INSERT, UPDATE, DELETE)",
+      "description": "Permit SELECT, INSERT, UPDATE and DELETE statements. Turn off to block all of these (including reads).",
+      "default": true
+    },
+    "allow_ddl": {
+      "type": "boolean",
+      "title": "Allow schema changes (ALTER, DROP, TRUNCATE)",
+      "description": "Permit ALTER, DROP and TRUNCATE statements. Independent of read/write.",
+      "default": false
+    },
+    "allow_all": {
+      "type": "boolean",
+      "title": "Allow all queries (DANGEROUS)",
+      "description": "Permit ANY single statement, including GRANT/REVOKE/CREATE/etc. Overrides the other two toggles. Leave off unless you fully trust the caller.",
+      "default": false
+    }
+  },
+  "mcpServers": {
+    "mysql": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/mysql-mcp-server",
+      "env": {
+        "SSH_HOST": "${user_config.ssh_host}",
+        "SSH_PORT": "22",
+        "SSH_USER": "${user_config.ssh_user}",
+        "SSH_KEY_PATH": "${user_config.ssh_key_path}",
+        "DB_PORT": "3306",
+        "DB_USER": "${user_config.db_user}",
+        "DB_PASSWORD": "${user_config.db_password}",
+        "DB_NAME": "${user_config.db_name}",
+        "ALLOW_READ_WRITE": "${user_config.allow_read_write}",
+        "ALLOW_DDL": "${user_config.allow_ddl}",
+        "ALLOW_ALL": "${user_config.allow_all}",
+        "LOG_QUERIES": "true",
+        "MAX_QUERY_TIME": "30s",
+        "MAX_ROWS": "1000"
+      }
+    }
+  }
+}

@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"fmt"
 	"mcp-mysql-server/config"
+	"mcp-mysql-server/credentials"
 	"mcp-mysql-server/errors"
 	"mcp-mysql-server/logger"
 	"mcp-mysql-server/tunnel"
 	"net"
+	"strings"
 	"sync"
 
 	"github.com/go-sql-driver/mysql"
@@ -20,18 +22,21 @@ type ConnectionInfo struct {
 	Name        string
 	Host        string
 	Description string
+	Credential  string
 	Active      bool
 }
 
 type connectionState struct {
-	host      string
-	tunnelMgr *tunnel.Manager
-	inner     *QueryTool
+	host       string
+	credential string
+	tunnelMgr  *tunnel.Manager
+	inner      *QueryTool
 }
 
 // LazyQueryTool manages multiple named MySQL connections with lazy initialization.
 type LazyQueryTool struct {
 	cfg         *config.Config
+	creds       *credentials.Store
 	log         *logger.Logger
 	mu          sync.Mutex
 	activeConn  string
@@ -39,24 +44,27 @@ type LazyQueryTool struct {
 }
 
 // NewLazyQueryTool creates a new lazy query tool. No connection is active by default.
-func NewLazyQueryTool(cfg *config.Config, log *logger.Logger) *LazyQueryTool {
+func NewLazyQueryTool(cfg *config.Config, creds *credentials.Store, log *logger.Logger) *LazyQueryTool {
 	conns := make(map[string]*connectionState, len(cfg.Connections))
 	for _, c := range cfg.Connections {
-		conns[c.Name] = &connectionState{host: c.Host}
+		conns[c.Name] = &connectionState{host: c.Host, credential: c.Credential}
 	}
 
 	return &LazyQueryTool{
 		cfg:         cfg,
+		creds:       creds,
 		log:         log,
 		activeConn:  "",
 		connections: conns,
 	}
 }
 
-// RunQuery establishes connections lazily, retries once on connection failure.
-func (l *LazyQueryTool) RunQuery(ctx context.Context, query string) (interface{}, error) {
-	if l.activeConn == "" {
-		return nil, errors.ErrNoActiveConnection
+// RunQuery runs a query against the given connection. If connName is empty it
+// reuses the last-used connection, or the only connection if exactly one exists.
+// Connections are established lazily and retried once on connection failure.
+func (l *LazyQueryTool) RunQuery(ctx context.Context, query, connName string) (interface{}, error) {
+	if err := l.selectConnection(connName); err != nil {
+		return nil, err
 	}
 
 	if err := l.ensureConnected(ctx); err != nil {
@@ -84,40 +92,124 @@ func (l *LazyQueryTool) RunQuery(ctx context.Context, query string) (interface{}
 	return state.inner.RunQuery(ctx, query)
 }
 
-// SwitchConnection changes the active connection by name.
-func (l *LazyQueryTool) SwitchConnection(name string) (string, error) {
+// TestConnection verifies connectivity for the given connection without running
+// a user query: it establishes the SSH tunnel and DB connection if needed,
+// performs a round-trip, and reports the MySQL server version. Like RunQuery,
+// an empty connName reuses the last-used connection (or the sole one). The
+// returned error distinguishes an SSH tunnel failure from a database failure.
+func (l *LazyQueryTool) TestConnection(ctx context.Context, connName string) (interface{}, error) {
+	if err := l.selectConnection(connName); err != nil {
+		return nil, err
+	}
+
+	if err := l.ensureConnected(ctx); err != nil {
+		return nil, err
+	}
+
+	version, err := l.pingActive(ctx)
+	if err != nil && isConnectionError(err) {
+		l.log.Info("Connection error during test, reconnecting %s", l.activeConn)
+		l.closeConnection(l.activeConn)
+		if err := l.ensureConnected(ctx); err != nil {
+			return nil, err
+		}
+		version, err = l.pingActive(ctx)
+	}
+	if err != nil {
+		l.log.Error("Connection test round-trip failed: %v", err)
+		return nil, errors.ErrDBConnectionFailed
+	}
+
+	l.mu.Lock()
+	name := l.activeConn
+	host := l.connections[name].host
+	l.mu.Unlock()
+
+	return map[string]interface{}{
+		"ok":             true,
+		"connection":     name,
+		"host":           host,
+		"ssh_host":       l.cfg.SSH.Host,
+		"database":       l.cfg.DB.Database,
+		"server_version": version,
+	}, nil
+}
+
+// pingActive runs a lightweight round-trip against the active connection and
+// returns the reported MySQL server version.
+func (l *LazyQueryTool) pingActive(ctx context.Context) (string, error) {
+	l.mu.Lock()
+	state := l.connections[l.activeConn]
+	l.mu.Unlock()
+	if state == nil || state.inner == nil {
+		return "", errors.ErrDBConnectionFailed
+	}
+
+	pingCtx, cancel := context.WithTimeout(ctx, l.cfg.Sec.MaxQueryTime)
+	defer cancel()
+
+	var version string
+	if err := state.inner.db.QueryRowContext(pingCtx, "SELECT VERSION()").Scan(&version); err != nil {
+		return "", err
+	}
+	return version, nil
+}
+
+// selectConnection resolves which connection a query should target and marks it
+// active. An explicit name always wins; otherwise the last-used connection is
+// reused, falling back to the sole connection when only one is configured.
+func (l *LazyQueryTool) selectConnection(connName string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	state, exists := l.connections[name]
-	if !exists {
-		return "", errors.ErrConnectionNotFound
+	if connName == "" {
+		if l.activeConn != "" {
+			return nil
+		}
+		if len(l.connections) == 1 {
+			for n := range l.connections {
+				l.activeConn = n
+			}
+			return nil
+		}
+		return errors.ErrNoActiveConnection
 	}
 
-	l.activeConn = name
-	return fmt.Sprintf("Switched to connection '%s' (host: %s)", name, state.host), nil
+	if _, exists := l.connections[connName]; !exists {
+		return errors.ErrConnectionNotFound
+	}
+	l.activeConn = connName
+	return nil
 }
 
-// AddConnection adds a new connection and persists to disk.
-func (l *LazyQueryTool) AddConnection(name, host, description string) (string, error) {
+// AddConnection adds a new connection and persists to disk. An empty credential
+// means the connection uses the "default" credential set.
+func (l *LazyQueryTool) AddConnection(name, host, description, credential string) (string, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	if _, exists := l.connections[name]; exists {
 		return "", fmt.Errorf("connection '%s' already exists", name)
 	}
+	if credential != "" && !l.creds.Has(credential) {
+		return "", errors.ErrCredentialNotFound
+	}
 
-	l.connections[name] = &connectionState{host: host}
-	l.cfg.Connections = append(l.cfg.Connections, config.ConnectionEntry{Name: name, Host: host, Description: description})
+	l.connections[name] = &connectionState{host: host, credential: credential}
+	l.cfg.Connections = append(l.cfg.Connections, config.ConnectionEntry{Name: name, Host: host, Description: description, Credential: credential})
 
 	if err := config.SaveConnections(l.cfg.ConnectionsFile, l.cfg.Connections); err != nil {
 		return "", fmt.Errorf("failed to save: %v", err)
 	}
 
+	msg := fmt.Sprintf("Added connection '%s' (host: %s", name, host)
 	if description != "" {
-		return fmt.Sprintf("Added connection '%s' (host: %s, description: %s)", name, host, description), nil
+		msg += fmt.Sprintf(", description: %s", description)
 	}
-	return fmt.Sprintf("Added connection '%s' (host: %s)", name, host), nil
+	if credential != "" {
+		msg += fmt.Sprintf(", credential: %s", credential)
+	}
+	return msg + ")", nil
 }
 
 // RemoveConnection removes a connection and persists to disk.
@@ -161,10 +253,11 @@ func (l *LazyQueryTool) RemoveConnection(name string) (string, error) {
 	return fmt.Sprintf("Removed connection '%s'", name), nil
 }
 
-// UpdateConnection changes the host and/or description of an existing connection
-// and persists to disk. Empty host or description means "leave unchanged"; at
-// least one must be provided.
-func (l *LazyQueryTool) UpdateConnection(name, host, description string) (string, error) {
+// UpdateConnection changes the host, description, and/or credential of an
+// existing connection and persists to disk. Empty fields mean "leave unchanged";
+// at least one must be provided. Changing the host or credential closes any
+// cached connection so the next query reconnects with the new settings.
+func (l *LazyQueryTool) UpdateConnection(name, host, description, credential string) (string, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -173,12 +266,15 @@ func (l *LazyQueryTool) UpdateConnection(name, host, description string) (string
 		return "", errors.ErrConnectionNotFound
 	}
 
-	if host == "" && description == "" {
-		return "", fmt.Errorf("nothing to update: provide a new host and/or description")
+	if host == "" && description == "" && credential == "" {
+		return "", fmt.Errorf("nothing to update: provide a new host, description, and/or credential")
+	}
+	if credential != "" && !l.creds.Has(credential) {
+		return "", errors.ErrCredentialNotFound
 	}
 
-	if host != "" {
-		// Close existing connection since the host is changing.
+	// A host or credential change invalidates any cached connection.
+	if host != "" || credential != "" {
 		if state.inner != nil {
 			state.inner.db.Close()
 			state.inner = nil
@@ -187,7 +283,12 @@ func (l *LazyQueryTool) UpdateConnection(name, host, description string) (string
 			state.tunnelMgr.Close()
 			state.tunnelMgr = nil
 		}
+	}
+	if host != "" {
 		state.host = host
+	}
+	if credential != "" {
+		state.credential = credential
 	}
 
 	// Update cfg.Connections slice.
@@ -199,6 +300,9 @@ func (l *LazyQueryTool) UpdateConnection(name, host, description string) (string
 			if description != "" {
 				l.cfg.Connections[i].Description = description
 			}
+			if credential != "" {
+				l.cfg.Connections[i].Credential = credential
+			}
 			break
 		}
 	}
@@ -207,14 +311,17 @@ func (l *LazyQueryTool) UpdateConnection(name, host, description string) (string
 		return "", fmt.Errorf("failed to save: %v", err)
 	}
 
-	switch {
-	case host != "" && description != "":
-		return fmt.Sprintf("Updated connection '%s' to host %s (description: %s)", name, host, description), nil
-	case host != "":
-		return fmt.Sprintf("Updated connection '%s' to host %s", name, host), nil
-	default:
-		return fmt.Sprintf("Updated connection '%s' description to: %s", name, description), nil
+	var parts []string
+	if host != "" {
+		parts = append(parts, fmt.Sprintf("host %s", host))
 	}
+	if description != "" {
+		parts = append(parts, fmt.Sprintf("description: %s", description))
+	}
+	if credential != "" {
+		parts = append(parts, fmt.Sprintf("credential: %s", credential))
+	}
+	return fmt.Sprintf("Updated connection '%s' (%s)", name, strings.Join(parts, ", ")), nil
 }
 
 // ListConnections returns all available connections with their status.
@@ -228,10 +335,38 @@ func (l *LazyQueryTool) ListConnections() []ConnectionInfo {
 			Name:        c.Name,
 			Host:        c.Host,
 			Description: c.Description,
+			Credential:  c.Credential,
 			Active:      c.Name == l.activeConn,
 		})
 	}
 	return infos
+}
+
+// CredentialInfo re-exports credentials.CredentialInfo so the MCP layer does not
+// need to import the credentials package directly.
+type CredentialInfo = credentials.CredentialInfo
+
+// AddCredential creates a new named credential set (password stored in the
+// keychain, name+user persisted to disk).
+func (l *LazyQueryTool) AddCredential(name, user, password string) (string, error) {
+	if err := l.creds.Add(name, user, password); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Added credential '%s' (user: %s)", name, user), nil
+}
+
+// RemoveCredential deletes a named credential set. Connections still referencing
+// it will fall back to failing at resolve time until re-pointed.
+func (l *LazyQueryTool) RemoveCredential(name string) (string, error) {
+	if err := l.creds.Remove(name); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Removed credential '%s'", name), nil
+}
+
+// ListCredentials returns all credential sets (default + named), without passwords.
+func (l *LazyQueryTool) ListCredentials() []CredentialInfo {
+	return l.creds.List()
 }
 
 // ensureConnected creates SSH tunnel and DB connection for the active connection if needed.
@@ -244,7 +379,13 @@ func (l *LazyQueryTool) ensureConnected(ctx context.Context) error {
 		return nil
 	}
 
-	l.log.Info("Establishing SSH tunnel and DB connection to %s (%s)", l.activeConn, state.host)
+	user, password, err := l.creds.Resolve(state.credential)
+	if err != nil {
+		l.log.Error("Failed to resolve credential %q for %s: %v", state.credential, l.activeConn, err)
+		return errors.ErrDBConnectionFailed
+	}
+
+	l.log.Info("Establishing SSH tunnel and DB connection to %s (%s) as %s", l.activeConn, state.host, user)
 
 	mgr := tunnel.NewManager(l.cfg, l.log)
 	if err := mgr.Connect(ctx); err != nil {
@@ -258,8 +399,8 @@ func (l *LazyQueryTool) ensureConnected(ctx context.Context) error {
 	})
 
 	dsn := fmt.Sprintf("%s:%s@%s(%s:%d)/%s?parseTime=true",
-		l.cfg.DB.User,
-		l.cfg.DB.Password,
+		user,
+		password,
 		dialerName,
 		state.host,
 		l.cfg.DB.Port,

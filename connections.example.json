@@ -1,0 +1,6 @@
+{
+  "connections": [
+    { "name": "primary", "host": "10.0.0.10", "description": "Example primary DB host" },
+    { "name": "replica", "host": "10.0.0.11", "description": "Example read replica", "credential": "reporting" }
+  ]
+}

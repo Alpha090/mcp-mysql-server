@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"mcp-mysql-server/errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -38,13 +39,18 @@ type DBConfig struct {
 }
 
 // SecurityConfig holds security and feature flags.
+//
+// Query permissions are three independent toggles:
+//   - AllowReadWrite: SELECT, INSERT, UPDATE, DELETE
+//   - AllowDDL:       ALTER, DROP, TRUNCATE
+//   - AllowAll:       any statement (dangerous); overrides the other two
 type SecurityConfig struct {
-	AllowInsert  bool
-	AllowUpdate  bool
-	AllowDelete  bool
-	LogQueries   bool
-	MaxQueryTime time.Duration
-	MaxRows      int
+	AllowReadWrite bool
+	AllowDDL       bool
+	AllowAll       bool
+	LogQueries     bool
+	MaxQueryTime   time.Duration
+	MaxRows        int
 }
 
 // Load reads configuration from environment variables.
@@ -58,7 +64,7 @@ func Load() (*Config, error) {
 			Host:     getEnv("SSH_HOST", ""),
 			Port:     getEnvInt("SSH_PORT", 22),
 			User:     getEnv("SSH_USER", ""),
-			KeyPath:  getEnv("SSH_KEY_PATH", ""),
+			KeyPath:  expandHome(getEnv("SSH_KEY_PATH", "")),
 			AuthSock: os.Getenv("SSH_AUTH_SOCK"),
 		},
 		DB: DBConfig{
@@ -69,17 +75,18 @@ func Load() (*Config, error) {
 			Database: getEnv("DB_NAME", ""),
 		},
 		Sec: SecurityConfig{
-			AllowInsert:  getEnvBool("ALLOW_INSERT", true),
-			AllowUpdate:  getEnvBool("ALLOW_UPDATE", true),
-			AllowDelete:  getEnvBool("ALLOW_DELETE", false),
-			LogQueries:   getEnvBool("LOG_QUERIES", false),
-			MaxQueryTime: getEnvDuration("MAX_QUERY_TIME", 30*time.Second),
-			MaxRows:      getEnvInt("MAX_ROWS", 1000),
+			AllowReadWrite: getEnvBool("ALLOW_READ_WRITE", true),
+			AllowDDL:       getEnvBool("ALLOW_DDL", false),
+			AllowAll:       getEnvBool("ALLOW_ALL", false),
+			LogQueries:     getEnvBool("LOG_QUERIES", false),
+			MaxQueryTime:   getEnvDuration("MAX_QUERY_TIME", 30*time.Second),
+			MaxRows:        getEnvInt("MAX_ROWS", 1000),
 		},
 	}
 
-	// Load connections from JSON file
-	connPath := getEnv("CONNECTIONS_FILE", "connections.json")
+	// Load connections from JSON file. Defaults to a per-user location so the
+	// add_connection tool can persist without any manual directory setup.
+	connPath := expandHome(getEnv("CONNECTIONS_FILE", "~/.config/mysql-mcp/connections.json"))
 	cfg.ConnectionsFile = connPath
 	conns, err := LoadConnections(connPath)
 	if err != nil {
@@ -120,6 +127,26 @@ func (c *Config) validate() error {
 		return fmt.Errorf("%w: missing required configuration: %v", errors.ErrConfigInvalid, missing)
 	}
 	return nil
+}
+
+// expandHome expands a leading "~" or "~/" to the user's home directory so
+// config values like "~/.ssh/id_rsa" work without the caller pre-expanding.
+func expandHome(path string) string {
+	if path == "~" || path == "" {
+		if path == "" {
+			return ""
+		}
+		if home, err := os.UserHomeDir(); err == nil {
+			return home
+		}
+		return path
+	}
+	if len(path) >= 2 && path[:2] == "~/" {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, path[2:])
+		}
+	}
+	return path
 }
 
 func getEnv(key, defaultValue string) string {

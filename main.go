@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"mcp-mysql-server/config"
+	"mcp-mysql-server/credentials"
 	"mcp-mysql-server/errors"
 	"mcp-mysql-server/logger"
 	"mcp-mysql-server/mcp"
 	"mcp-mysql-server/tools"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 )
 
@@ -48,7 +50,16 @@ func initializeApp(ctx context.Context) (*App, error) {
 		return nil, errors.ErrConfigInvalid
 	}
 
-	queryTool := tools.NewLazyQueryTool(cfg, log)
+	// Credential sets live beside the connections file. The "default" set is
+	// seeded from the plugin-config DB_USER/DB_PASSWORD.
+	credsPath := filepath.Join(filepath.Dir(cfg.ConnectionsFile), "credentials.json")
+	creds, err := credentials.NewStore(cfg.DB.User, cfg.DB.Password, credsPath)
+	if err != nil {
+		log.Error("Failed to load credentials: %v", err)
+		return nil, errors.ErrConfigInvalid
+	}
+
+	queryTool := tools.NewLazyQueryTool(cfg, creds, log)
 	server := mcp.NewServer(queryTool, log)
 
 	return &App{

@@ -33,7 +33,7 @@ func (q *QueryTool) RunQuery(ctx context.Context, query string) (interface{}, er
 	}
 
 	// Validate query
-	if err := security.ValidateQuery(query, q.cfg.Sec.AllowInsert, q.cfg.Sec.AllowUpdate, q.cfg.Sec.AllowDelete); err != nil {
+	if err := security.ValidateQuery(query, q.cfg.Sec.AllowReadWrite, q.cfg.Sec.AllowDDL, q.cfg.Sec.AllowAll); err != nil {
 		q.log.Error("Query validation failed: %v", err)
 		return nil, err
 	}

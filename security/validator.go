@@ -2,36 +2,29 @@ package security
 
 import (
 	"mcp-mysql-server/errors"
-	"regexp"
 	"strings"
 )
 
-// DangerousKeywords are SQL keywords/statements that are rejected outright,
-// regardless of the ALLOW_* flags, because they can alter schema, permissions,
-// or server state.
-var DangerousKeywords = []string{
-	"DROP", "ALTER", "TRUNCATE", "GRANT", "REVOKE",
-	"CREATE", "FLUSH", "KILL", "LOCK", "UNLOCK",
-	"SHOW PROCESSLIST", "SHUTDOWN", "SUPER",
-}
-
-// dangerousRe matches any dangerous keyword on a word boundary, case-insensitive.
-// Word boundaries prevent false positives on identifiers that merely contain a
-// keyword (e.g. "created_at", "locked", "grants").
-var dangerousRe = buildDangerousRegexp(DangerousKeywords)
-
-func buildDangerousRegexp(keywords []string) *regexp.Regexp {
-	parts := make([]string, len(keywords))
-	for i, kw := range keywords {
-		parts[i] = regexp.QuoteMeta(kw)
-	}
-	return regexp.MustCompile(`(?i)\b(` + strings.Join(parts, "|") + `)\b`)
-}
+// Statement groups gated by the three permission toggles. A statement's group
+// is determined by its leading keyword.
+var (
+	// readWriteStatements are permitted when AllowReadWrite is set.
+	readWriteStatements = []string{"SELECT", "WITH", "INSERT", "UPDATE", "DELETE"}
+	// ddlStatements are permitted when AllowDDL is set.
+	ddlStatements = []string{"ALTER", "DROP", "TRUNCATE"}
+)
 
 // ValidateQuery checks whether a query is safe to execute. It enforces, in order:
-// non-empty input, a single statement only, no dangerous keywords, and that the
-// statement type is permitted by the ALLOW_* flags.
-func ValidateQuery(query string, allowInsert, allowUpdate, allowDelete bool) error {
+// non-empty input, a single statement only, and that the statement type is
+// permitted by the permission toggles.
+//
+//   - allowAll   → any single statement is permitted (dangerous; overrides the rest).
+//   - allowRW    → SELECT / WITH / INSERT / UPDATE / DELETE.
+//   - allowDDL   → ALTER / DROP / TRUNCATE.
+//
+// Anything else (GRANT, REVOKE, CREATE, FLUSH, KILL, SHUTDOWN, SHOW, …) is only
+// reachable via allowAll.
+func ValidateQuery(query string, allowRW, allowDDL, allowAll bool) error {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return errors.ErrInvalidQuery
@@ -43,34 +36,50 @@ func ValidateQuery(query string, allowInsert, allowUpdate, allowDelete bool) err
 		return errors.ErrMultipleStatements
 	}
 
-	// Reject dangerous keywords outright.
-	if dangerousRe.MatchString(query) {
-		return errors.ErrDangerousKeyword
+	// Dangerous mode: allow any single statement regardless of type.
+	if allowAll {
+		return nil
 	}
 
-	// Enforce statement-type permissions.
 	queryUpper := strings.ToUpper(query)
-	switch {
-	case strings.HasPrefix(queryUpper, "SELECT"):
-		return nil
-	case strings.HasPrefix(queryUpper, "INSERT"):
-		if !allowInsert {
+	if hasLeadingKeyword(queryUpper, readWriteStatements) {
+		if !allowRW {
 			return errors.ErrQueryNotAllowed
 		}
 		return nil
-	case strings.HasPrefix(queryUpper, "UPDATE"):
-		if !allowUpdate {
-			return errors.ErrQueryNotAllowed
-		}
-		return nil
-	case strings.HasPrefix(queryUpper, "DELETE"):
-		if !allowDelete {
-			return errors.ErrQueryNotAllowed
-		}
-		return nil
-	default:
-		return errors.ErrQueryNotAllowed
 	}
+	if hasLeadingKeyword(queryUpper, ddlStatements) {
+		if !allowDDL {
+			return errors.ErrQueryNotAllowed
+		}
+		return nil
+	}
+
+	return errors.ErrQueryNotAllowed
+}
+
+// hasLeadingKeyword reports whether the (already upper-cased) query begins with
+// any of the given keywords on a word boundary, so "UPDATES" or "DROPLET" are
+// not mistaken for "UPDATE"/"DROP".
+func hasLeadingKeyword(queryUpper string, keywords []string) bool {
+	for _, kw := range keywords {
+		if !strings.HasPrefix(queryUpper, kw) {
+			continue
+		}
+		if len(queryUpper) == len(kw) {
+			return true
+		}
+		// Next char after the keyword must be a non-identifier byte.
+		c := queryUpper[len(kw)]
+		if c != '_' && !isAlphaNum(c) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlphaNum(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
 // countSemicolons counts semicolons in the query, ignoring those inside string

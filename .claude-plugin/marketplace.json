@@ -1,0 +1,15 @@
+{
+  "name": "sql-mcp",
+  "owner": {
+    "name": "Alpha090",
+    "email": "abhishekmr125@gmail.com"
+  },
+  "description": "MySQL-over-SSH MCP server, packaged as a Claude Code plugin.",
+  "plugins": [
+    {
+      "name": "mysql-mcp",
+      "source": "./",
+      "description": "Query MySQL databases through an SSH tunnel via MCP."
+    }
+  ]
+}

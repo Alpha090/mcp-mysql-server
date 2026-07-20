@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 )
 
 // ConnectionEntry defines a named MySQL connection target.
@@ -11,6 +12,9 @@ type ConnectionEntry struct {
 	Name        string `json:"name"`
 	Host        string `json:"host"`
 	Description string `json:"description,omitempty"`
+	// Credential is the name of the credential set to authenticate with. Empty
+	// means the "default" set seeded from plugin config.
+	Credential string `json:"credential,omitempty"`
 }
 
 type connectionsFile struct {
@@ -23,6 +27,11 @@ func SaveConnections(path string, entries []ConnectionEntry) error {
 	data, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshaling connections: %w", err)
+	}
+	if dir := filepath.Dir(path); dir != "" {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return fmt.Errorf("creating connections dir %s: %w", dir, err)
+		}
 	}
 	return os.WriteFile(path, data, 0644)
 }

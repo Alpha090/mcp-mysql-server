@@ -1,0 +1,14 @@
+# Local secrets / machine-specific config — never commit
+.env
+connections.json
+credentials.json
+mcp-config.json
+mcp-config-fixed.json
+
+# Local Claude settings
+.claude/settings.local.json
+.claude/worktrees/
+
+# Stray binaries at repo root (the tracked plugin binary lives in bin/)
+/mcp-mysql-server
+/mcp-mysql-server-v2

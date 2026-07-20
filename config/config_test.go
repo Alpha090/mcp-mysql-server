@@ -66,16 +66,15 @@ func TestLoad_Defaults(t *testing.T) {
 		t.Errorf("Expected default DB port 3306, got %d", cfg.DB.Port)
 	}
 
-	if !cfg.Sec.AllowInsert {
-		t.Error("Expected default AllowInsert to be true")
+	if !cfg.Sec.AllowReadWrite {
+		t.Error("Expected default AllowReadWrite to be true")
 	}
 
-	if !cfg.Sec.AllowUpdate {
-		t.Error("Expected default AllowUpdate to be true")
+	if cfg.Sec.AllowDDL {
+		t.Error("Expected default AllowDDL to be false")
 	}
 
-	if cfg.Sec.AllowDelete {
-		t.Error("Expected default AllowDelete to be false")
+	if cfg.Sec.AllowAll {
+		t.Error("Expected default AllowAll to be false")
 	}
 }
-
